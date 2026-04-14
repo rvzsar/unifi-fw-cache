@@ -13,7 +13,7 @@ jobs:
   cache-firmware:
     runs-on: ubuntu-latest
     env:
-      FIRMWARE_CATALOG_URL: 'https://fw-update.ubnt.com/api/firmware-latest?'
+      FIRMWARE_CATALOG_URL: 'https://fw-update.ubnt.com/api/firmware-latest?platform=U7PG2&channel=release'
     steps:
       - name: 📥 Клонировать репозиторий
         uses: actions/checkout@v4
