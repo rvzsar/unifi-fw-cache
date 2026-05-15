@@ -1,4 +1,5 @@
 name: Cache UniFi Firmware
+
 on:
   schedule:
     - cron: '0 0 1 * *'  # 1-го числа каждого месяца
@@ -19,6 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # Полная история для тегов
+          token: ${{ secrets.GITHUB_TOKEN }}
       
       - name: ⚙️ Установить зависимости
         run: sudo apt-get update && sudo apt-get install -y jq curl
@@ -50,7 +52,7 @@ jobs:
             echo "Последний релиз: $LATEST_TAG"
             
             # Получаем файлы из последнего релиза
-            git checkout $LATEST_TAG -- *.bin 2>/dev/null || true
+            git checkout "$LATEST_TAG" -- *.bin 2>/dev/null || true
           fi
           
           for DEVICE in $devices_array; do
@@ -188,18 +190,18 @@ jobs:
           echo "" >> release_notes.md
           echo "**Устройства:** ${{ steps.set-devices.outputs.devices }}" >> release_notes.md
           
-          # Создаем релиз
+          # Создаем релиз (используем файл для JSON)
+          echo "{\"tag_name\":\"$RELEASE_TAG\",\"name\":\"UniFi Firmware $DATE\",\"body\":\"$(cat release_notes.md | jq -Rs .)\",\"draft\":false,\"prerelease\":false}" > release_payload.json
+          
           release_response=$(curl -s -X POST \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
             -H "Content-Type: application/json" \
-            -d "$(jq -n \
-              --arg tag "$RELEASE_TAG" \
-              --arg name "UniFi Firmware $DATE" \
-              --arg body "$(cat release_notes.md)" \
-              '{"tag_name":$tag,"name":$name,"body":$body,"draft":false,"prerelease":false}')" \
+            -d @"release_payload.json" \
             "https://api.github.com/repos/${{ github.repository }}/releases")
           
           upload_url=$(echo "$release_response" | jq -r '.upload_url // empty' | sed 's/{.*}//')
+          
+          echo "upload_url=$upload_url" >> $GITHUB_OUTPUT
           
           if [ -n "$upload_url" ] && [ "$upload_url" != "null" ]; then
             # Загружаем все .bin файлы
@@ -218,5 +220,5 @@ jobs:
       - name: 🧹 Очистка
         if: always()
         run: |
-          rm -f firmware_api.json firmware_*.json devices_info.txt updates_info.md release_notes.md report.md 2>/dev/null || true
+          rm -f firmware_api.json firmware_*.json devices_info.txt updates_info.md release_notes.md report.md release_payload.json 2>/dev/null || true
           git checkout main --force 2>/dev/null || true
