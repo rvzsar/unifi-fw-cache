@@ -13,13 +13,11 @@ on:
 jobs:
   cache-firmware:
     runs-on: ubuntu-latest
-    env:
-      FIRMWARE_CATALOG_URL: 'https://fw-update.ubnt.com/api/firmware-latest?platform=U7PG2&channel=release'
     steps:
       - name: 📥 Клонировать репозиторий
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Полная история для тегов
+          fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
       
       - name: ⚙️ Установить зависимости
@@ -36,69 +34,80 @@ jobs:
           echo "devices=${DEVICES}" >> $GITHUB_OUTPUT
           echo "devices_array=${DEVICES//,/ }" >> $GITHUB_ENV
 
-      - name: 📥 Получить каталог прошивок
-        run: curl -s -o firmware_api.json "$FIRMWARE_CATALOG_URL"
-
-      - name: 🔄 Найти и проверить обновления
-        id: check-updates
+      - name: 📥 Получить каталог прошивок для каждого устройства
+        id: get-firmware
         run: |
           echo "## Сравнение версий:" > updates_info.md
           UPDATES_FOUND=0
+          touch devices_info.txt
           
           # Получаем последний релиз с прошивками
           LATEST_TAG=$(git describe --tags --match "firmware-*" --abbrev=0 2>/dev/null || echo "none")
           
           if [ "$LATEST_TAG" != "none" ]; then
             echo "Последний релиз: $LATEST_TAG"
-            
-            # Получаем файлы из последнего релиза
             git checkout "$LATEST_TAG" -- *.bin 2>/dev/null || true
           fi
           
           for DEVICE in $devices_array; do
-            echo -e "\n=== Проверка $DEVICE ==="
+            echo ""
+            echo "=== Проверка $DEVICE ==="
             
-            # Получаем информацию о новой прошивке
-            if jq -e --arg dev "$DEVICE" '._embedded.firmware[] | select(.platform == $dev)' firmware_api.json > "firmware_${DEVICE}.json" 2>/dev/null; then
-              NEW_VERSION=$(jq -r '.version' "firmware_${DEVICE}.json")
-              NEW_URL=$(jq -r '._links.data.href' "firmware_${DEVICE}.json")
+            # Получаем информацию о прошивке с правильным фильтром API
+            API_URL="https://fw-update.ubnt.com/api/firmware?filter=eq~~platform~~${DEVICE}&filter=eq~~channel~~release&sort=-version&limit=1"
+            echo "API URL: $API_URL"
+            
+            if ! curl -s -o "firmware_${DEVICE}.json" "$API_URL"; then
+              echo "❌ Ошибка при запросе к API для $DEVICE"
+              continue
+            fi
+            
+            # Проверяем, что API вернул данные
+            if ! jq -e '._embedded.firmware' firmware_${DEVICE}.json > /dev/null 2>&1; then
+              echo "❌ Прошивка для $DEVICE не найдена в API"
+              cat firmware_${DEVICE}.json
+              continue
+            fi
+            
+            NEW_VERSION=$(jq -r '._embedded.firmware[0].version' firmware_${DEVICE}.json)
+            NEW_URL=$(jq -r '._embedded.firmware[0]._links.data.href' firmware_${DEVICE}.json)
+            
+            echo "Новая версия для $DEVICE: $NEW_VERSION"
+            echo "URL: $NEW_URL"
+            
+            # Ищем текущий файл
+            CURRENT_FILE=$(ls ${DEVICE}_*.bin 2>/dev/null | head -1)
+            
+            if [ -f "$CURRENT_FILE" ]; then
+              CURRENT_VERSION=$(echo "$CURRENT_FILE" | grep -oP "${DEVICE}_\K[^\.]+(?=\.bin)")
+              echo "Текущая: $CURRENT_VERSION"
+              echo "Новая:   $NEW_VERSION"
               
-              # Ищем текущую версию (если есть файлы)
-              CURRENT_FILE=$(ls ${DEVICE}_*.bin 2>/dev/null | head -1)
-              
-              if [ -f "$CURRENT_FILE" ]; then
-                # Извлекаем версию из имени файла
-                CURRENT_VERSION=$(echo "$CURRENT_FILE" | grep -oP "${DEVICE}_\K[^\.]+(?=\.bin)")
-                echo "Текущая: $CURRENT_VERSION"
-                echo "Новая:   $NEW_VERSION"
-                
-                if [ "$CURRENT_VERSION" != "$NEW_VERSION" ]; then
-                  echo "⚠️ НАЙДЕНО ОБНОВЛЕНИЕ!"
-                  echo "$DEVICE|$NEW_VERSION|$NEW_URL|update" >> devices_info.txt
-                  echo "- **$DEVICE**: $CURRENT_VERSION → $NEW_VERSION 🔄" >> updates_info.md
-                  UPDATES_FOUND=$((UPDATES_FOUND + 1))
-                else
-                  echo "✅ Версия актуальна"
-                  echo "$DEVICE|$NEW_VERSION|$NEW_URL|current" >> devices_info.txt
-                  echo "- $DEVICE: $CURRENT_VERSION (актуально)" >> updates_info.md
-                fi
-              else
-                # Файла нет, скачиваем первую версию
-                echo "⚠️ Файл не найден, будет скачана новая версия"
-                echo "$DEVICE|$NEW_VERSION|$NEW_URL|new" >> devices_info.txt
-                echo "- **$DEVICE**: новая прошивка $NEW_VERSION 📥" >> updates_info.md
+              if [ "$CURRENT_VERSION" != "$NEW_VERSION" ]; then
+                echo "⚠️ НАЙДЕНО ОБНОВЛЕНИЕ!"
+                echo "$DEVICE|$NEW_VERSION|$NEW_URL|update" >> devices_info.txt
+                echo "- **$DEVICE**: $CURRENT_VERSION → $NEW_VERSION 🔄" >> updates_info.md
                 UPDATES_FOUND=$((UPDATES_FOUND + 1))
+              else
+                echo "✅ Версия актуальна"
+                echo "$DEVICE|$NEW_VERSION|$NEW_URL|current" >> devices_info.txt
+                echo "- $DEVICE: $CURRENT_VERSION (актуально)" >> updates_info.md
               fi
             else
-              echo "❌ Прошивка для $DEVICE не найдена"
+              echo "⚠️ Файл не найден, будет скачана новая версия"
+              echo "$DEVICE|$NEW_VERSION|$NEW_URL|new" >> devices_info.txt
+              echo "- **$DEVICE**: новая прошивка $NEW_VERSION 📥" >> updates_info.md
+              UPDATES_FOUND=$((UPDATES_FOUND + 1))
             fi
           done
           
           echo "updates_found=$UPDATES_FOUND" >> $GITHUB_OUTPUT
+          echo ""
           echo "Найдено обновлений: $UPDATES_FOUND"
+          cat updates_info.md
 
       - name: ⏩ Пропуск если нет обновлений
-        if: steps.check-updates.outputs.updates_found == '0'
+        if: steps.get-firmware.outputs.updates_found == '0'
         run: |
           echo "Обновлений не найдено, завершаем работу"
           echo "### Отчет:" > report.md
@@ -109,79 +118,80 @@ jobs:
           exit 0
 
       - name: ⬇️ Скачать новые прошивки
-        if: steps.check-updates.outputs.updates_found > '0'
+        if: steps.get-firmware.outputs.updates_found > '0'
         run: |
           echo "Скачиваем обновленные прошивки..."
           
-          # Удаляем только старые версии тех устройств, которые обновляются
+          if [ ! -f devices_info.txt ]; then
+            echo "❌ Ошибка: devices_info.txt не найден"
+            exit 1
+          fi
+          
           while IFS='|' read -r DEVICE VERSION URL STATUS; do
             if [ "$STATUS" = "update" ] || [ "$STATUS" = "new" ]; then
+              echo ""
+              echo "=== Обработка $DEVICE $VERSION ==="
+              
               # Удаляем старый файл этого устройства
               rm -f ${DEVICE}_*.bin 2>/dev/null || true
               
               # Скачиваем новый
               FW_FILENAME="${DEVICE}_${VERSION}.bin"
-              echo "Скачивание: $DEVICE $VERSION"
+              echo "Скачивание: $FW_FILENAME от $URL"
               
-              curl -L -s -o "$FW_FILENAME" "$URL"
-              
-              if [ -f "$FW_FILENAME" ]; then
-                FILESIZE=$(stat -c%s "$FW_FILENAME")
-                if [ "$FILESIZE" -gt 1000000 ]; then
-                  echo "✅ $FW_FILENAME - $FILESIZE байт"
-                else
-                  echo "❌ Файл слишком мал, удаляем"
-                  rm -f "$FW_FILENAME"
+              if curl -L -s -f -o "$FW_FILENAME" "$URL"; then
+                if [ -f "$FW_FILENAME" ]; then
+                  FILESIZE=$(stat -c%s "$FW_FILENAME")
+                  echo "Файл скачан: $FILESIZE байт"
+                  if [ "$FILESIZE" -lt 1000000 ]; then
+                    echo "❌ Файл слишком мал ($FILESIZE байт), удаляем"
+                    rm -f "$FW_FILENAME"
+                  else
+                    echo "✅ $FW_FILENAME успешно скачан"
+                    ls -lh "$FW_FILENAME"
+                  fi
                 fi
+              else
+                echo "❌ Ошибка при скачивании $FW_FILENAME"
               fi
             fi
           done < devices_info.txt
           
-          # Сохраняем также актуальные прошивки
-          while IFS='|' read -r DEVICE VERSION URL STATUS; do
-            if [ "$STATUS" = "current" ]; then
-              # Ищем существующий файл
-              CURRENT_FILE=$(ls ${DEVICE}_*.bin 2>/dev/null | head -1)
-              if [ ! -f "$CURRENT_FILE" ]; then
-                echo "⚠️ Актуальный файл $DEVICE не найден, скачиваем..."
-                FW_FILENAME="${DEVICE}_${VERSION}.bin"
-                curl -L -s -o "$FW_FILENAME" "$URL"
-              fi
-            fi
-          done < devices_info.txt
+          echo ""
+          echo "=== Список скачанных файлов ==="
+          ls -lh *.bin 2>/dev/null || echo "Нет .bin файлов"
 
       - name: 🏷️ Удалить старый релиз если есть обновления
-        if: steps.check-updates.outputs.updates_found > '0'
+        if: steps.get-firmware.outputs.updates_found > '0'
         run: |
-          # Получаем список релизов
           API_URL="https://api.github.com/repos/${{ github.repository }}/releases"
           releases=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" "$API_URL")
           
-          # Находим последний релиз с прошивками
           latest_release=$(echo "$releases" | jq -r '.[0] | select(.tag_name | startswith("firmware-")) | "\(.id)|\(.tag_name)"')
           
           if [ -n "$latest_release" ] && [ "$latest_release" != "null|null" ]; then
             IFS='|' read -r release_id tag_name <<< "$latest_release"
             echo "Удаление последнего релиза: $tag_name"
             
-            # Удаляем релиз
             curl -s -X DELETE \
               -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
               "https://api.github.com/repos/${{ github.repository }}/releases/$release_id"
             
-            # Удаляем тег
             curl -s -X DELETE \
               -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
               "https://api.github.com/repos/${{ github.repository }}/git/refs/tags/$tag_name"
+            
+            echo "✅ Релиз удален"
+          else
+            echo "Нет старого релиза для удаления"
           fi
 
       - name: 📝 Создать новый релиз
-        if: steps.check-updates.outputs.updates_found > '0'
+        if: steps.get-firmware.outputs.updates_found > '0'
         run: |
           DATE=$(date +'%Y-%m-%d')
           RELEASE_TAG="firmware-$DATE"
           
-          # Создаем описание
           echo "## UniFi Firmware - $DATE" > release_notes.md
           echo "" >> release_notes.md
           cat updates_info.md >> release_notes.md
@@ -190,8 +200,16 @@ jobs:
           echo "" >> release_notes.md
           echo "**Устройства:** ${{ steps.set-devices.outputs.devices }}" >> release_notes.md
           
-          # Создаем релиз (используем файл для JSON)
-          echo "{\"tag_name\":\"$RELEASE_TAG\",\"name\":\"UniFi Firmware $DATE\",\"body\":\"$(cat release_notes.md | jq -Rs .)\",\"draft\":false,\"prerelease\":false}" > release_payload.json
+          # Создаем JSON payload в файле
+          RELEASE_BODY=$(cat release_notes.md | jq -Rs .)
+          jq -n \
+            --arg tag "$RELEASE_TAG" \
+            --arg name "UniFi Firmware $DATE" \
+            --argjson body "$RELEASE_BODY" \
+            '{"tag_name": $tag, "name": $name, "body": $body, "draft": false, "prerelease": false}' > release_payload.json
+          
+          echo "Payload:"
+          cat release_payload.json
           
           release_response=$(curl -s -X POST \
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
@@ -199,12 +217,17 @@ jobs:
             -d @"release_payload.json" \
             "https://api.github.com/repos/${{ github.repository }}/releases")
           
+          echo "Ответ от API:"
+          echo "$release_response" | jq .
+          
           upload_url=$(echo "$release_response" | jq -r '.upload_url // empty' | sed 's/{.*}//')
           
-          echo "upload_url=$upload_url" >> $GITHUB_OUTPUT
-          
-          if [ -n "$upload_url" ] && [ "$upload_url" != "null" ]; then
-            # Загружаем все .bin файлы
+          if [ -n "$upload_url" ] && [ "$upload_url" != "null" ] && [ "$upload_url" != "" ]; then
+            echo ""
+            echo "Upload URL: $upload_url"
+            echo ""
+            echo "=== Загрузка .bin файлов ==="
+            
             for bin_file in *.bin; do
               if [ -f "$bin_file" ]; then
                 echo "Загрузка: $bin_file"
@@ -213,8 +236,13 @@ jobs:
                   -H "Content-Type: application/octet-stream" \
                   --data-binary @"$bin_file" \
                   "$upload_url?name=$bin_file"
+                echo ""
+                echo "✅ $bin_file загружен"
               fi
             done
+          else
+            echo "❌ Ошибка: upload_url не получен"
+            exit 1
           fi
 
       - name: 🧹 Очистка
